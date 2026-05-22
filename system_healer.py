@@ -562,6 +562,7 @@ def run_full_health_check(fast_only: bool = False) -> Dict[str, Any]:
             "source": "Proactive Connectivity Check",
             "raw_text": report["internet"]["detail"],
             "severity": "error",
+            "priority": 10,
         })
 
     # 2. DNS resolution (3s timeout)
@@ -572,12 +573,28 @@ def run_full_health_check(fast_only: bool = False) -> Dict[str, Any]:
             "source": "Proactive DNS Check",
             "raw_text": report["dns"]["detail"],
             "severity": "error",
+            "priority": 10,
         })
 
-    # ── FULL CHECKS (every 5th cycle — adds ~5 seconds) ──────────────────
-    if not fast_only:
+    # If network is down, ALWAYS check Wi-Fi adapter even on fast scans to find root cause
+    network_down = not report["internet"]["ok"] or not report["dns"]["ok"]
 
-        # 3. Event Log entries
+    # ── FULL CHECKS (every 5th cycle — adds ~5 seconds) ──────────────────
+    
+    if not fast_only or network_down:
+        # Wi-Fi adapter status
+        report["wifi"] = check_wifi_status()
+        if report["wifi"]["status"] == "disabled":
+            report["issues_found"].append({
+                "type": "wifi_disabled",
+                "source": "Wi-Fi Adapter Check",
+                "raw_text": report["wifi"]["detail"],
+                "severity": "error",
+                "priority": 100,  # Root cause priority — trumps general network errors
+            })
+
+    if not fast_only:
+        # Event Log entries
         report["event_log_entries"] = check_event_logs()
         if report["event_log_entries"]:
             for entry in report["event_log_entries"]:
@@ -586,17 +603,8 @@ def run_full_health_check(fast_only: bool = False) -> Dict[str, Any]:
                     "source": f"Event Log ({entry['provider']})",
                     "raw_text": f"[{entry['level']}] {entry['provider']}: {entry['message']}",
                     "severity": "error" if entry["level"] in ("Error", "Critical") else "warning",
+                    "priority": 5,
                 })
-
-        # 4. Wi-Fi adapter status
-        report["wifi"] = check_wifi_status()
-        if report["wifi"]["status"] == "disabled":
-            report["issues_found"].append({
-                "type": "wifi_disabled",
-                "source": "Wi-Fi Adapter Check",
-                "raw_text": report["wifi"]["detail"],
-                "severity": "error",
-            })
 
     scanner_logger.info(
         f"Health check ({mode}): {len(report['issues_found'])} issues found"
@@ -1426,7 +1434,11 @@ def watch_loop() -> None:
                 watcher_logger.debug("No issues found — system healthy")
             else:
                 # Process the most severe issue first
-                issues.sort(key=lambda x: 0 if x.get("severity") == "error" else 1)
+                # Prioritize by 'priority' (highest first), then 'severity'
+                issues.sort(key=lambda x: (
+                    -x.get("priority", 0),
+                    0 if x.get("severity") == "error" else 1
+                ))
                 top_issue = issues[0]
 
                 # Dedup via hash
